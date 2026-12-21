@@ -357,7 +357,7 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
     }
 
     func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
-        session(session, didAdd: anchors)
+        self.session(session, didAdd: anchors)
     }
 
     func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
