@@ -57,6 +57,10 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
     @Published var showPlanes: Bool = true
     /// 导出时仅保留区域框内网格（区域框存在时生效）
     @Published var exportRegionOnly: Bool = true
+    /// 导出时过滤环境面（墙/地/天花板/桌/椅/窗/门，靠 meshWithClassification）
+    @Published var exportFilterEnvironment: Bool = true
+    /// 导出时清理孤立小碎片连通域
+    @Published var exportRemoveFragments: Bool = true
 
     // 扫描引导（frame 回调计算，主线程发布）
     @Published var coveredSectors: Set<Int> = []
@@ -118,6 +122,9 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             config.frameSemantics.insert(.sceneDepth)
         }
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth) {
+            config.frameSemantics.insert(.smoothedSceneDepth)
+        }
         config.environmentTexturing = .none
         return config
     }
@@ -154,6 +161,18 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         state = .scanning
         setGuidanceActive(true)
         trackingMessage = "继续扫描中"
+    }
+
+    /// 进入 Object Capture 精细模式前暂停 LiDAR ARSession，避免相机冲突
+    func pauseForObjectCapture() {
+        if state == .scanning { pauseScan() }
+        arView?.session.pause()
+        setGuidanceActive(false)
+    }
+
+    /// 从精细模式回来：idle 时恢复相机预览
+    func resumeAfterObjectCapture() {
+        if state == .idle { startPreview() }
     }
 
     func clearAll() {
@@ -240,7 +259,8 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         meta = saved
         let mesh = SessionManager.loadMesh(id: saved.id)
         if !mesh.isEmpty {
-            chunks[UUID()] = MeshChunk(vertices: mesh.vertices, indices: mesh.indices)
+            chunks[UUID()] = MeshChunk(vertices: mesh.vertices, indices: mesh.indices,
+                                       classifications: mesh.faceClassifications)
         }
         photos = SessionManager.loadPhotos(id: saved.id)
         boundingBox = saved.boundingBox
@@ -258,6 +278,12 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
             let base = UInt32(out.vertexCount)
             out.vertices.append(contentsOf: chunk.vertices)
             out.indices.append(contentsOf: chunk.indices.map { $0 + base })
+            if chunk.classifications.count == chunk.faceCount {
+                out.faceClassifications.append(contentsOf: chunk.classifications)
+            } else {
+                out.faceClassifications.append(
+                    contentsOf: [UInt8](repeating: 0, count: chunk.faceCount))
+            }
         }
         return out
     }
@@ -456,21 +482,30 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         meta.boundingBox = boundingBox
         meta.regionBoundingBox = regionBoundingBox
         let mesh = mergedMesh()
-        if exportRegionOnly, let region = regionBoundingBox, !mesh.isEmpty {
-            let cropped = MeshExporter.crop(mesh: mesh, region: region)
-            guard cropped.faceCount > 0 else {
-                trackingMessage = "区域框内没有网格，请调整区域或关闭「仅导出区域内」"
-                return nil
-            }
-        }
-        guard let url = SessionManager.makeExportZip(meta: meta, mesh: mesh, photos: photos,
-                                                     cropToRegion: exportRegionOnly) else {
-            trackingMessage = "导出失败：区域框内没有网格，请调整区域后重试"
+        let processed = MeshExporter.processExport(
+            mesh: mesh, region: regionBoundingBox,
+            cropToRegion: exportRegionOnly,
+            filterEnvironment: exportFilterEnvironment,
+            removeFragments: exportRemoveFragments)
+        if let stage = processed.emptyStage {
+            trackingMessage = "导出失败：\(stage)"
             return nil
         }
-        if exportRegionOnly && regionBoundingBox != nil {
-            trackingMessage = "已导出（仅区域框内网格）"
+        guard let url = SessionManager.makeExportZip(
+            meta: meta, mesh: mesh, photos: photos,
+            cropToRegion: exportRegionOnly,
+            filterEnvironment: exportFilterEnvironment,
+            removeFragments: exportRemoveFragments) else {
+            trackingMessage = "导出失败，请检查导出开关后重试"
+            return nil
         }
+        var notes: [String] = []
+        if processed.info.environmentFiltered { notes.append("已过滤环境面") }
+        if processed.info.cropped { notes.append("仅区域框内") }
+        if processed.info.fragmentsCleaned {
+            notes.append("清理碎片 \(processed.info.removedFragmentCount) 处")
+        }
+        trackingMessage = notes.isEmpty ? "已导出" : "已导出（\(notes.joined(separator: "、"))）"
         return url
     }
 
@@ -695,7 +730,18 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
                 }
             }
         }
-        return MeshChunk(vertices: vertices, indices: indices)
+        // 每面分类（meshWithClassification 才有；无则留空，导出时全保留）
+        var classifications: [UInt8] = []
+        if let classSource = geometry.classification, classSource.count == faceCount {
+            classifications.reserveCapacity(faceCount)
+            let cBuffer = classSource.buffer.contents()
+            for f in 0..<faceCount {
+                let ptr = cBuffer.advanced(by: classSource.offset + f * classSource.stride)
+                classifications.append(ptr.loadUnaligned(as: UInt8.self))
+            }
+        }
+        return MeshChunk(vertices: vertices, indices: indices,
+                         classifications: classifications)
     }
 
     static func scnGeometry(from chunk: MeshChunk) -> SCNGeometry {

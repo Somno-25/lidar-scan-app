@@ -1,19 +1,26 @@
 import Foundation
 import simd
 
-/// 导出裁剪信息，写入 measurements.json
+/// 导出处理信息（分类过滤 / 区域裁剪 / 碎片清理），写入 measurements.json
 struct ExportCropInfo {
     var cropped: Bool = false
     var faceCountBefore: Int = 0
     var faceCountAfter: Int = 0
     var vertexCountBefore: Int = 0
     var vertexCountAfter: Int = 0
+    var environmentFiltered: Bool = false
+    var faceCountBeforeFilter: Int = 0
+    var faceCountAfterFilter: Int = 0
+    var fragmentsCleaned: Bool = false
+    var removedFragmentCount: Int = 0
+    var faceCountBeforeCleanup: Int = 0
+    var faceCountAfterCleanup: Int = 0
 }
 
 enum MeshExporter {
 
-    /// 按区域包围盒（毫米）裁剪：三角形质心在框内才保留，并重映射顶点索引
-    static func crop(mesh: MergedMesh, region: BoundingBoxMM) -> MergedMesh {
+    /// 通用选面重建：只保留 keep(faceIndex) 为 true 的三角形，重映射顶点并保留分类
+    static func selecting(mesh: MergedMesh, keep: (Int) -> Bool) -> MergedMesh {
         var out = MergedMesh()
         var remap: [UInt32: UInt32] = [:]
         func mappedIndex(_ old: UInt32) -> UInt32 {
@@ -24,17 +31,139 @@ enum MeshExporter {
             remap[old] = newIndex
             return newIndex
         }
-        for f in 0..<mesh.faceCount {
-            let ia = mesh.indices[f * 3], ib = mesh.indices[f * 3 + 1], ic = mesh.indices[f * 3 + 2]
-            let a = mesh.vertex(at: Int(ia)), b = mesh.vertex(at: Int(ib)), c = mesh.vertex(at: Int(ic))
-            let centroidMM = (a + b + c) / 3 * 1000
-            let inside = Double(centroidMM.x) >= region.minX && Double(centroidMM.x) <= region.maxX
-                && Double(centroidMM.y) >= region.minY && Double(centroidMM.y) <= region.maxY
-                && Double(centroidMM.z) >= region.minZ && Double(centroidMM.z) <= region.maxZ
-            guard inside else { continue }
-            out.indices.append(contentsOf: [mappedIndex(ia), mappedIndex(ib), mappedIndex(ic)])
+        let hasClass = mesh.faceClassifications.count == mesh.faceCount
+        for f in 0..<mesh.faceCount where keep(f) {
+            out.indices.append(contentsOf: [
+                mappedIndex(mesh.indices[f * 3]),
+                mappedIndex(mesh.indices[f * 3 + 1]),
+                mappedIndex(mesh.indices[f * 3 + 2])
+            ])
+            if hasClass { out.faceClassifications.append(mesh.faceClassifications[f]) }
         }
         return out
+    }
+
+    /// 按区域包围盒（毫米）裁剪：三角形质心在框内才保留
+    static func crop(mesh: MergedMesh, region: BoundingBoxMM) -> MergedMesh {
+        selecting(mesh: mesh) { f in
+            let a = mesh.vertex(at: Int(mesh.indices[f * 3]))
+            let b = mesh.vertex(at: Int(mesh.indices[f * 3 + 1]))
+            let c = mesh.vertex(at: Int(mesh.indices[f * 3 + 2]))
+            let centroidMM = (a + b + c) / 3 * 1000
+            return Double(centroidMM.x) >= region.minX && Double(centroidMM.x) <= region.maxX
+                && Double(centroidMM.y) >= region.minY && Double(centroidMM.y) <= region.maxY
+                && Double(centroidMM.z) >= region.minZ && Double(centroidMM.z) <= region.maxZ
+        }
+    }
+
+    /// 环境面分类（ARMeshClassification）：wall/floor/ceiling/table/seat/window/door
+    static let environmentClasses: Set<UInt8> = [1, 2, 3, 4, 5, 6, 7]
+
+    /// 过滤环境面：只留 none(0) 及未知分类；无分类数据时原样返回
+    static func filterEnvironment(mesh: MergedMesh) -> MergedMesh {
+        guard mesh.faceClassifications.count == mesh.faceCount, mesh.faceCount > 0 else {
+            return mesh
+        }
+        return selecting(mesh: mesh) { f in
+            !environmentClasses.contains(mesh.faceClassifications[f])
+        }
+    }
+
+    /// 碎片清理：删除面数 < max(50, 最大连通域 2%) 的孤立连通域。
+    /// 连通性按量化到毫米的顶点位置判定（跨 chunk 的相邻面也能连通）。
+    /// 返回 (清理后网格, 删除的碎片数)；只有一个连通域时原样返回。
+    static func removeFragments(mesh: MergedMesh) -> (mesh: MergedMesh, removedCount: Int) {
+        let faceCount = mesh.faceCount
+        guard faceCount > 0 else { return (mesh, 0) }
+        // 并查集
+        var parent = Array(0..<faceCount)
+        func find(_ x: Int) -> Int {
+            var root = x
+            while parent[root] != root { root = parent[root] }
+            var cur = x
+            while parent[cur] != root { let next = parent[cur]; parent[cur] = root; cur = next }
+            return root
+        }
+        func union(_ a: Int, _ b: Int) {
+            let ra = find(a), rb = find(b)
+            if ra != rb { parent[rb] = ra }
+        }
+        // 量化顶点位置（毫米取整）→ 首个使用该位置的面
+        struct PosKey: Hashable { var x: Int32; var y: Int32; var z: Int32 }
+        var firstFaceAtPos: [PosKey: Int] = [:]
+        firstFaceAtPos.reserveCapacity(mesh.vertexCount)
+        for f in 0..<faceCount {
+            for k in 0..<3 {
+                let v = mesh.vertex(at: Int(mesh.indices[f * 3 + k])) * 1000
+                let key = PosKey(x: Int32(v.x.rounded()), y: Int32(v.y.rounded()),
+                                 z: Int32(v.z.rounded()))
+                if let other = firstFaceAtPos[key] {
+                    union(f, other)
+                } else {
+                    firstFaceAtPos[key] = f
+                }
+            }
+        }
+        var componentSizes: [Int: Int] = [:]
+        for f in 0..<faceCount { componentSizes[find(f), default: 0] += 1 }
+        guard componentSizes.count > 1,
+              let largest = componentSizes.values.max() else { return (mesh, 0) }
+        let threshold = max(50, Int(Double(largest) * 0.02))
+        let smallRoots = Set(componentSizes.filter { $0.value < threshold }.keys)
+        guard !smallRoots.isEmpty else { return (mesh, 0) }
+        let cleaned = selecting(mesh: mesh) { f in !smallRoots.contains(find(f)) }
+        // 清理后为空（理论上不会，最大域必保留）则放弃清理
+        guard cleaned.faceCount > 0 else { return (mesh, 0) }
+        return (cleaned, smallRoots.count)
+    }
+
+    /// 导出流水线：分类过滤 → 区域裁剪 → 碎片清理。
+    /// 任一步把网格清零时返回 emptyStage 说明（调用方提示用户关对应开关），mesh 为空。
+    static func processExport(mesh: MergedMesh,
+                              region: BoundingBoxMM?,
+                              cropToRegion: Bool,
+                              filterEnvironment: Bool,
+                              removeFragments: Bool)
+        -> (mesh: MergedMesh, info: ExportCropInfo, emptyStage: String?) {
+        var info = ExportCropInfo(
+            cropped: false,
+            faceCountBefore: mesh.faceCount, faceCountAfter: mesh.faceCount,
+            vertexCountBefore: mesh.vertexCount, vertexCountAfter: mesh.vertexCount,
+            environmentFiltered: false,
+            faceCountBeforeFilter: mesh.faceCount, faceCountAfterFilter: mesh.faceCount,
+            fragmentsCleaned: false, removedFragmentCount: 0,
+            faceCountBeforeCleanup: mesh.faceCount, faceCountAfterCleanup: mesh.faceCount)
+        var current = mesh
+        if filterEnvironment, !current.isEmpty {
+            let filtered = Self.filterEnvironment(mesh: current)
+            info.environmentFiltered = filtered.faceCount != current.faceCount
+            info.faceCountAfterFilter = filtered.faceCount
+            guard filtered.faceCount > 0 else {
+                return (MergedMesh(), info, "过滤环境面后没有剩余网格（扫到的可能全是墙面/桌面），请关闭「过滤环境面」后重试")
+            }
+            current = filtered
+        }
+        if cropToRegion, let region = region, !current.isEmpty {
+            let croppedMesh = crop(mesh: current, region: region)
+            info.cropped = true
+            info.faceCountBefore = current.faceCount
+            info.vertexCountBefore = current.vertexCount
+            info.faceCountAfter = croppedMesh.faceCount
+            info.vertexCountAfter = croppedMesh.vertexCount
+            guard croppedMesh.faceCount > 0 else {
+                return (MergedMesh(), info, "区域框内没有网格，请调整区域或关闭「仅导出区域内」")
+            }
+            current = croppedMesh
+        }
+        if removeFragments, !current.isEmpty {
+            info.faceCountBeforeCleanup = current.faceCount
+            let result = Self.removeFragments(mesh: current)
+            info.fragmentsCleaned = result.removedCount > 0
+            info.removedFragmentCount = result.removedCount
+            info.faceCountAfterCleanup = result.mesh.faceCount
+            current = result.mesh
+        }
+        return (current, info, nil)
     }
 
     // MARK: STL 二进制（单位：毫米）
@@ -116,6 +245,13 @@ enum MeshExporter {
             var faceCountAfterCrop: Int
             var vertexCountBeforeCrop: Int
             var vertexCountAfterCrop: Int
+            var environmentFiltered: Bool
+            var faceCountBeforeFilter: Int
+            var faceCountAfterFilter: Int
+            var fragmentsCleaned: Bool
+            var removedFragmentCount: Int
+            var faceCountBeforeCleanup: Int
+            var faceCountAfterCleanup: Int
             var note: String
         }
         func box(_ b: BoundingBoxMM?) -> BBox? {
@@ -145,6 +281,13 @@ enum MeshExporter {
             faceCountAfterCrop: crop.faceCountAfter,
             vertexCountBeforeCrop: crop.vertexCountBefore,
             vertexCountAfterCrop: crop.vertexCountAfter,
+            environmentFiltered: crop.environmentFiltered,
+            faceCountBeforeFilter: crop.faceCountBeforeFilter,
+            faceCountAfterFilter: crop.faceCountAfterFilter,
+            fragmentsCleaned: crop.fragmentsCleaned,
+            removedFragmentCount: crop.removedFragmentCount,
+            faceCountBeforeCleanup: crop.faceCountBeforeCleanup,
+            faceCountAfterCleanup: crop.faceCountAfterCleanup,
             note: "LiDAR mesh accuracy approx +/-10mm. Verify critical dimensions with calipers."
         )
         let enc = JSONEncoder()

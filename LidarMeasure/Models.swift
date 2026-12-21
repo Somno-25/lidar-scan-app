@@ -6,6 +6,25 @@ import simd
 struct MeshChunk: Codable {
     var vertices: [Float]   // x,y,z,x,y,z...
     var indices: [UInt32]   // 三角形索引
+    /// 每面分类（ARMeshClassification rawValue：0 none,1 wall,2 floor,3 ceiling,
+    /// 4 table,5 seat,6 window,7 door）；无分类时为空数组
+    var classifications: [UInt8] = []
+
+    enum CodingKeys: String, CodingKey { case vertices, indices, classifications }
+
+    init(vertices: [Float], indices: [UInt32], classifications: [UInt8] = []) {
+        self.vertices = vertices
+        self.indices = indices
+        self.classifications = classifications
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        vertices = try c.decode([Float].self, forKey: .vertices)
+        indices = try c.decode([UInt32].self, forKey: .indices)
+        // 旧版会话文件没有此字段，缺省为空（导出时全保留）
+        classifications = try c.decodeIfPresent([UInt8].self, forKey: .classifications) ?? []
+    }
 
     var vertexCount: Int { vertices.count / 3 }
     var faceCount: Int { indices.count / 3 }
@@ -19,6 +38,8 @@ struct MeshChunk: Codable {
 struct MergedMesh {
     var vertices: [Float] = []
     var indices: [UInt32] = []
+    /// 每面分类，与 indices 的三角形一一对应；为空表示无分类数据
+    var faceClassifications: [UInt8] = []
     var vertexCount: Int { vertices.count / 3 }
     var faceCount: Int { indices.count / 3 }
     var isEmpty: Bool { vertices.isEmpty }

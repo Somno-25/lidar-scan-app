@@ -29,8 +29,9 @@ enum SessionManager {
         if let data = try? enc.encode(m) {
             try? data.write(to: dir.appendingPathComponent("meta.json"))
         }
-        // 网格以 chunk 形式存 JSON（顶点 Float 数组 + 索引），量级可接受
-        let chunk = MeshChunk(vertices: mesh.vertices, indices: mesh.indices)
+        // 网格以 chunk 形式存 JSON（顶点 Float 数组 + 索引 + 每面分类），量级可接受
+        let chunk = MeshChunk(vertices: mesh.vertices, indices: mesh.indices,
+                              classifications: mesh.faceClassifications)
         if let data = try? JSONEncoder().encode(chunk) {
             try? data.write(to: dir.appendingPathComponent("mesh.json"))
         }
@@ -66,7 +67,8 @@ enum SessionManager {
               let chunk = try? JSONDecoder().decode(MeshChunk.self, from: data) else {
             return MergedMesh()
         }
-        return MergedMesh(vertices: chunk.vertices, indices: chunk.indices)
+        return MergedMesh(vertices: chunk.vertices, indices: chunk.indices,
+                          faceClassifications: chunk.classifications)
     }
 
     static func loadPhotos(id: UUID) -> [UIImage] {
@@ -80,25 +82,21 @@ enum SessionManager {
         try? FileManager.default.removeItem(at: sessionDir(id))
     }
 
-    /// 生成导出 ZIP（mesh 三格式 + measurements.json + 照片），返回临时文件 URL
-    /// cropToRegion 为 true 且 meta 带区域包围盒时，只导出区域框内的三角形；
-    /// 裁剪后为空返回 nil（调用方负责提示用户），不生成空文件。
+    /// 生成导出 ZIP（mesh 三格式 + measurements.json + 照片），返回临时文件 URL。
+    /// 流水线：分类过滤（filterEnvironment）→ 区域裁剪（cropToRegion）→ 碎片清理（removeFragments）。
+    /// 任一步清零返回 nil（调用方提示用户），不生成空文件。
     static func makeExportZip(meta: ScanSessionMeta, mesh: MergedMesh, photos: [UIImage],
-                              cropToRegion: Bool = true) -> URL? {
-        var exportMesh = mesh
-        var crop = ExportCropInfo(cropped: false,
-                                  faceCountBefore: mesh.faceCount,
-                                  faceCountAfter: mesh.faceCount,
-                                  vertexCountBefore: mesh.vertexCount,
-                                  vertexCountAfter: mesh.vertexCount)
-        if cropToRegion, let region = meta.regionBoundingBox, !mesh.isEmpty {
-            let croppedMesh = MeshExporter.crop(mesh: mesh, region: region)
-            guard croppedMesh.faceCount > 0 else { return nil }
-            exportMesh = croppedMesh
-            crop.cropped = true
-            crop.faceCountAfter = croppedMesh.faceCount
-            crop.vertexCountAfter = croppedMesh.vertexCount
-        }
+                              cropToRegion: Bool = true,
+                              filterEnvironment: Bool = true,
+                              removeFragments: Bool = true) -> URL? {
+        let processed = MeshExporter.processExport(
+            mesh: mesh, region: meta.regionBoundingBox,
+            cropToRegion: cropToRegion,
+            filterEnvironment: filterEnvironment,
+            removeFragments: removeFragments)
+        guard processed.emptyStage == nil else { return nil }
+        let exportMesh = processed.mesh
+        let crop = processed.info
         var m = meta
         m.vertexCount = exportMesh.vertexCount
         m.faceCount = exportMesh.faceCount

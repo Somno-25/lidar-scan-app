@@ -2,7 +2,7 @@ import SwiftUI
 import simd
 
 // eroast 风格：灰阶 + 发丝线 + 胶囊按钮 + 系统语义色，单一强调色
-private enum Theme {
+enum Theme {
     static let accent = Color(red: 0.16, green: 0.65, blue: 0.70)   // 青，与网格线框呼应
     static let card = Color(.secondarySystemBackground)
     static let hairline = Color.primary.opacity(0.08)
@@ -18,6 +18,7 @@ struct ContentView: View {
     @State private var measurementName = ""
     @State private var showNameAlert = false
     @State private var sessionNameDraft = ""
+    @State private var showObjectCapture = false
 
     var body: some View {
         ZStack {
@@ -37,6 +38,10 @@ struct ContentView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
+        }
+        .fullScreenCover(isPresented: $showObjectCapture,
+                         onDismiss: { vm.resumeAfterObjectCapture() }) {
+            ObjectCaptureScreen()
         }
         .sheet(isPresented: $showDataSheet) { DataSheet(vm: vm) }
         .sheet(isPresented: $showSessions) { SessionsSheet(vm: vm, isPresented: $showSessions) }
@@ -100,6 +105,22 @@ struct ContentView: View {
                       systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(.orange)
             }
+            Button {
+                vm.pauseForObjectCapture()
+                showObjectCapture = true
+            } label: {
+                Label(ObjectCaptureModel.isSupported
+                      ? "精细扫描（Object Capture）" : "精细扫描（此设备不支持）",
+                      systemImage: "cube.transparent")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(Theme.accent.opacity(0.14), in: Capsule())
+                    .foregroundStyle(ObjectCaptureModel.isSupported
+                                     ? Theme.accent : Color.secondary)
+            }
+            .buttonStyle(.plain)
+            .disabled(!ObjectCaptureModel.isSupported)
         }
         .padding(16)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -370,6 +391,14 @@ struct DataSheet: View {
                 }
 
                 Section("导出") {
+                    Toggle("过滤环境面", isOn: $vm.exportFilterEnvironment)
+                        .tint(Theme.accent)
+                    Text("删除分类为墙 / 地面 / 天花板 / 桌面 / 座椅 / 窗 / 门的面，只留物体本身。旧会话无分类数据时自动跳过。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Toggle("清理碎片", isOn: $vm.exportRemoveFragments)
+                        .tint(Theme.accent)
+                    Text("删除孤立的小碎片连通域（面数不足最大连通域 2% 或 50 面）。")
+                        .font(.caption).foregroundStyle(.secondary)
                     Toggle("仅导出区域内", isOn: $vm.exportRegionOnly)
                         .tint(Theme.accent)
                     Text(vm.regionBoundingBox == nil
@@ -449,7 +478,9 @@ struct SessionsSheet: View {
                                 let photos = SessionManager.loadPhotos(id: s.id)
                                 if let url = SessionManager.makeExportZip(
                                     meta: s, mesh: mesh, photos: photos,
-                                    cropToRegion: vm.exportRegionOnly) {
+                                    cropToRegion: vm.exportRegionOnly,
+                                    filterEnvironment: vm.exportFilterEnvironment,
+                                    removeFragments: vm.exportRemoveFragments) {
                                     shareItems = [url]
                                 } else {
                                     exportFailed = true
@@ -480,7 +511,7 @@ struct SessionsSheet: View {
             .alert("导出失败", isPresented: $exportFailed) {
                 Button("好", role: .cancel) {}
             } message: {
-                Text("区域框内没有网格。载入该会话调整区域，或在「数据」页关闭「仅导出区域内」后重试。")
+                Text("导出处理后没有剩余网格。载入该会话调整区域，或在「数据」页关闭「过滤环境面 / 仅导出区域内」后重试。")
             }
         }
     }
