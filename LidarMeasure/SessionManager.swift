@@ -4,7 +4,7 @@ import UIKit
 /// 本地会话存储：Documents/Sessions/<uuid>/{meta.json, mesh.json, photos/*.jpg}
 enum SessionManager {
     static var rootDir: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
         let dir = docs.appendingPathComponent("Sessions", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir

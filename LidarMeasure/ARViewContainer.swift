@@ -23,6 +23,8 @@ struct ARViewContainer: UIViewRepresentable {
                                          action: #selector(Coordinator.handleTap(_:)))
         view.addGestureRecognizer(tap)
         context.coordinator.arView = view
+        // 进界面即启动相机预览，避免黑屏（等视图挂载后再 run）
+        DispatchQueue.main.async { [weak viewModel] in viewModel?.startPreview() }
         return view
     }
 

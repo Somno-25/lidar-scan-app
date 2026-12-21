@@ -11,7 +11,8 @@ struct MeshChunk: Codable {
     var faceCount: Int { indices.count / 3 }
 
     func vertex(at i: Int) -> SIMD3<Float> {
-        SIMD3<Float>(vertices[i * 3], vertices[i * 3 + 1], vertices[i * 3 + 2])
+        guard i >= 0, i * 3 + 2 < vertices.count else { return .zero }
+        return SIMD3<Float>(vertices[i * 3], vertices[i * 3 + 1], vertices[i * 3 + 2])
     }
 }
 
@@ -23,7 +24,8 @@ struct MergedMesh {
     var isEmpty: Bool { vertices.isEmpty }
 
     func vertex(at i: Int) -> SIMD3<Float> {
-        SIMD3<Float>(vertices[i * 3], vertices[i * 3 + 1], vertices[i * 3 + 2])
+        guard i >= 0, i * 3 + 2 < vertices.count else { return .zero }
+        return SIMD3<Float>(vertices[i * 3], vertices[i * 3 + 1], vertices[i * 3 + 2])
     }
 }
 

@@ -1,6 +1,13 @@
 import SwiftUI
 import simd
 
+// eroast 风格：灰阶 + 发丝线 + 胶囊按钮 + 系统语义色，单一强调色
+private enum Theme {
+    static let accent = Color(red: 0.16, green: 0.65, blue: 0.70)   // 青，与网格线框呼应
+    static let card = Color(.secondarySystemBackground)
+    static let hairline = Color.primary.opacity(0.08)
+}
+
 struct ContentView: View {
     @StateObject private var vm = ScanViewModel()
     @State private var measureMode = false
@@ -21,25 +28,20 @@ struct ContentView: View {
             }
             .ignoresSafeArea()
 
-            VStack(spacing: 10) {
-                topBar
+            VStack(spacing: 12) {
+                topCard
                 Spacer()
                 if measureMode { measureHint }
-                bottomControls
+                bottomBar
             }
-            .padding()
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
         }
-        .sheet(isPresented: $showDataSheet) {
-            DataSheet(vm: vm)
-        }
-        .sheet(isPresented: $showSessions) {
-            SessionsSheet(vm: vm, isPresented: $showSessions)
-        }
+        .sheet(isPresented: $showDataSheet) { DataSheet(vm: vm) }
+        .sheet(isPresented: $showSessions) { SessionsSheet(vm: vm, isPresented: $showSessions) }
         .sheet(isPresented: Binding(get: { shareItems != nil },
                                      set: { if !$0 { shareItems = nil } })) {
-            if let items = shareItems {
-                ShareSheet(items: items)
-            }
+            if let items = shareItems { ShareSheet(items: items) }
         }
         .alert("保存测量", isPresented: $showNameAlert) {
             TextField("名称，如：笼子宽度", text: $measurementName)
@@ -55,122 +57,162 @@ struct ContentView: View {
                 Text(String(format: "距离 %.1f mm", p.mm))
             }
         }
-        .onAppear { sessionNameDraft = vm.meta.name }
+        .onAppear {
+            sessionNameDraft = vm.meta.name
+            vm.startPreview()
+        }
     }
 
-    // MARK: 顶部状态
-    private var topBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+    // MARK: 顶部信息卡
+    private var topCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Circle()
+                    .fill(vm.state == .scanning ? Theme.accent
+                          : (vm.state == .paused ? Color.orange : Color.secondary))
+                    .frame(width: 9, height: 9)
                 TextField("会话名称", text: $sessionNameDraft)
                     .font(.headline)
-                    .foregroundColor(.white)
                     .onSubmit { vm.meta.name = sessionNameDraft }
                 Spacer()
-                Button {
+                iconButton(vm.showPlanes ? "square.grid.3x3.fill" : "square.grid.3x3") {
                     vm.setPlanesVisible(!vm.showPlanes)
-                } label: {
-                    Image(systemName: vm.showPlanes ? "square.grid.3x3.fill" : "square.grid.3x3")
-                        .foregroundColor(.white)
                 }
-                Button { showSessions = true } label: {
-                    Image(systemName: "folder.fill").foregroundColor(.white)
-                }
+                iconButton("folder") { showSessions = true }
             }
             Text(vm.trackingMessage)
                 .font(.subheadline)
-                .foregroundColor(.yellow)
-            HStack(spacing: 14) {
-                Label("\(vm.vertexCount) 点", systemImage: "point.3.connected.trianglepath.dotted")
-                Label("\(vm.faceCount) 面", systemImage: "triangle")
-                Label("\(vm.planeCount) 平面", systemImage: "rectangle.on.rectangle")
-                Label("\(vm.photos.count) 照片", systemImage: "camera")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 0) {
+                stat(value: "\(vm.vertexCount)", label: "顶点")
+                stat(value: "\(vm.faceCount)", label: "面")
+                stat(value: "\(vm.planeCount)", label: "平面")
+                stat(value: "\(vm.photos.count)", label: "照片")
+                if let box = vm.boundingBox {
+                    stat(value: String(format: "%.0f×%.0f×%.0f", box.sizeX, box.sizeY, box.sizeZ),
+                         label: "包围盒 mm")
+                }
             }
-            .font(.caption)
-            .foregroundColor(.white.opacity(0.9))
             if !vm.lidarSupported {
-                Text("此设备不支持 LiDAR 网格重建，只能测距/平面检测")
-                    .font(.caption).foregroundColor(.red)
-            }
-            if let box = vm.boundingBox {
-                Text(String(format: "包围盒 %.0f × %.0f × %.0f mm", box.sizeX, box.sizeY, box.sizeZ))
-                    .font(.caption).foregroundColor(.cyan)
+                Label("此设备不支持 LiDAR 网格重建，只能测距 / 平面检测",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
             }
         }
-        .padding(12)
-        .background(Color.black.opacity(0.55))
-        .cornerRadius(14)
+        .padding(16)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .strokeBorder(Theme.hairline, lineWidth: 1))
+    }
+
+    private func stat(value: String, label: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value)
+                .font(.system(.title3, design: .monospaced).weight(.semibold))
+                .lineLimit(1).minimumScaleFactor(0.6)
+            Text(label).font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func iconButton(_ name: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: name)
+                .font(.body.weight(.medium))
+                .frame(width: 36, height: 36)
+                .background(Color.primary.opacity(0.06), in: Circle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var measureHint: some View {
-        Text(vm.pendingPoint == nil ? "测距模式：点选第一个点" : "已选起点，点选第二个点")
-            .font(.subheadline).bold()
-            .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(Color.orange.opacity(0.85))
-            .foregroundColor(.black)
-            .cornerRadius(20)
+        Label(vm.pendingPoint == nil ? "测距：点选第一个点" : "已选起点，点选第二个点",
+              systemImage: "ruler")
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 16).padding(.vertical, 9)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.5), lineWidth: 1))
     }
 
-    // MARK: 底部大按钮
-    private var bottomControls: some View {
+    // MARK: 底部工具栏
+    private var bottomBar: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                bigButton(title: vm.state == .scanning ? "暂停" : (vm.state == .paused ? "继续" : "开始扫描"),
-                          icon: vm.state == .scanning ? "pause.fill" : "play.fill",
-                          color: .green) {
-                    vm.meta.name = sessionNameDraft
-                    switch vm.state {
-                    case .idle: vm.startNewScan()
-                    case .scanning: vm.pauseScan()
-                    case .paused: vm.resumeScan()
-                    }
+            // 主操作：胶囊大按钮（eroast 烘焙页同款）
+            Button {
+                vm.meta.name = sessionNameDraft
+                switch vm.state {
+                case .idle: vm.startNewScan()
+                case .scanning: vm.pauseScan()
+                case .paused: vm.resumeScan()
                 }
-                bigButton(title: "清空", icon: "trash", color: .red) {
-                    vm.clearAll()
-                }
+            } label: {
+                Label(vm.state == .scanning ? "暂停扫描"
+                      : (vm.state == .paused ? "继续扫描" : "开始扫描"),
+                      systemImage: vm.state == .scanning ? "pause.fill" : "play.fill")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+                    .background(Theme.accent, in: Capsule())
+                    .foregroundStyle(.white)
             }
-            HStack(spacing: 10) {
-                bigButton(title: measureMode ? "退出测距" : "两点测距",
-                          icon: "ruler", color: measureMode ? .orange : .blue) {
+            .buttonStyle(.plain)
+
+            HStack(spacing: 8) {
+                toolButton(measureMode ? "退出测距" : "测距", icon: "ruler",
+                           active: measureMode, enabled: vm.state != .idle) {
                     measureMode.toggle()
                     if !measureMode { vm.clearMarkers() }
                 }
-                bigButton(title: "拍照", icon: "camera.fill", color: .purple) {
+                toolButton("拍照", icon: "camera", enabled: vm.state != .idle) {
                     vm.capturePhoto()
                 }
-                bigButton(title: "数据", icon: "list.bullet.rectangle", color: .teal) {
+                toolButton("数据", icon: "list.bullet") {
                     vm.updateBoundingBox()
                     showDataSheet = true
                 }
-            }
-            HStack(spacing: 10) {
-                bigButton(title: "保存会话", icon: "square.and.arrow.down", color: .indigo) {
+                toolButton("保存", icon: "square.and.arrow.down",
+                           enabled: vm.hasExportableData) {
                     vm.meta.name = sessionNameDraft
                     vm.saveSession()
                 }
-                bigButton(title: "导出 ZIP", icon: "square.and.arrow.up", color: .pink) {
+                toolButton("导出", icon: "square.and.arrow.up",
+                           enabled: vm.hasExportableData) {
                     vm.meta.name = sessionNameDraft
-                    if let url = vm.exportZipURL() {
-                        shareItems = [url]
-                    }
+                    if let url = vm.exportZipURL() { shareItems = [url] }
+                }
+                toolButton("清空", icon: "trash", destructive: true,
+                           enabled: vm.state != .idle || vm.hasExportableData) {
+                    measureMode = false
+                    vm.clearAll()
                 }
             }
+            .padding(10)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(Theme.hairline, lineWidth: 1))
         }
     }
 
-    private func bigButton(title: String, icon: String, color: Color,
-                           action: @escaping () -> Void) -> some View {
+    private func toolButton(_ title: String, icon: String,
+                            active: Bool = false, destructive: Bool = false,
+                            enabled: Bool = true,
+                            action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                Text(title).bold()
+            VStack(spacing: 4) {
+                Image(systemName: icon).font(.body.weight(.medium))
+                Text(title).font(.caption2)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .background(color.opacity(0.85))
-            .foregroundColor(.white)
-            .cornerRadius(14)
+            .padding(.vertical, 8)
+            .foregroundStyle(!enabled ? Color.secondary.opacity(0.4)
+                             : destructive ? Color.red
+                             : active ? Theme.accent : Color.primary)
+            .background(active ? Theme.accent.opacity(0.14) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
     }
 }
 
@@ -189,11 +231,16 @@ struct DataSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("整体包围盒（mm）") {
+                Section("整体包围盒") {
                     if let b = vm.boundingBox {
-                        Text(String(format: "长(X) %.1f   高(Y) %.1f   深(Z) %.1f", b.sizeX, b.sizeY, b.sizeZ))
+                        HStack(spacing: 0) {
+                            dimStat("长 X", b.sizeX)
+                            dimStat("高 Y", b.sizeY)
+                            dimStat("深 Z", b.sizeZ)
+                        }
+                        .padding(.vertical, 4)
                     } else {
-                        Text("暂无网格，先扫描").foregroundColor(.secondary)
+                        Text("暂无网格，先扫描").foregroundStyle(.secondary)
                     }
                     Button("重新计算") { vm.updateBoundingBox() }
                 }
@@ -209,38 +256,41 @@ struct DataSheet: View {
                             zRange: min(zMin, zMax)...max(zMin, zMax))
                     }
                     if let b = vm.regionBoundingBox {
-                        Text(String(format: "区域尺寸 %.1f × %.1f × %.1f mm", b.sizeX, b.sizeY, b.sizeZ))
-                            .foregroundColor(.cyan)
+                        Text(String(format: "区域尺寸 %.1f × %.1f × %.1f mm",
+                                    b.sizeX, b.sizeY, b.sizeZ))
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundStyle(Theme.accent)
                     }
                 }
 
                 Section("测量记录") {
                     if vm.meta.measurements.isEmpty {
-                        Text("暂无。用「两点测距」点选两点后保存。").foregroundColor(.secondary)
+                        Text("暂无。用「测距」点选两点后保存。").foregroundStyle(.secondary)
                     }
                     ForEach(vm.meta.measurements) { m in
                         HStack {
-                            VStack(alignment: .leading) {
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(m.name)
                                 Text(m.createdAt, style: .time)
-                                    .font(.caption).foregroundColor(.secondary)
+                                    .font(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Text(String(format: "%.1f mm", m.distanceMM)).bold()
+                            Text(String(format: "%.1f mm", m.distanceMM))
+                                .font(.system(.body, design: .monospaced).weight(.semibold))
+                            if selectedMeasurementID == m.id {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Theme.accent)
+                            }
                         }
                         .contentShape(Rectangle())
                         .onTapGesture { selectedMeasurementID = m.id }
-                        .listRowBackground(selectedMeasurementID == m.id
-                                           ? Color.blue.opacity(0.25) : Color.clear)
                     }
-                    .onDelete { offsets in
-                        vm.meta.measurements.remove(atOffsets: offsets)
-                    }
+                    .onDelete { offsets in vm.meta.measurements.remove(atOffsets: offsets) }
                 }
 
                 Section("标定校验（卡尺实测 vs App 测距）") {
                     Text("先在上方点选一条测量，再输入卡尺量得的真实长度。")
-                        .font(.caption).foregroundColor(.secondary)
+                        .font(.caption).foregroundStyle(.secondary)
                     HStack {
                         TextField("已知长度 mm", text: $knownMMText)
                             .keyboardType(.decimalPad)
@@ -256,21 +306,19 @@ struct DataSheet: View {
                     }
                     ForEach(vm.meta.calibrations) { c in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(c.measurementName).bold()
+                            Text(c.measurementName).fontWeight(.semibold)
                             Text(String(format: "卡尺 %.1f mm，App %.1f mm，误差 %+.2f%%",
                                         c.knownMM, c.measuredMM, c.errorPercent))
                                 .font(.caption)
-                                .foregroundColor(abs(c.errorPercent) < 2 ? .green : .orange)
+                                .foregroundStyle(abs(c.errorPercent) < 2 ? Color.green : Color.orange)
                         }
                     }
-                    .onDelete { offsets in
-                        vm.meta.calibrations.remove(atOffsets: offsets)
-                    }
+                    .onDelete { offsets in vm.meta.calibrations.remove(atOffsets: offsets) }
                 }
 
                 Section("说明") {
                     Text("LiDAR 网格精度约 ±10mm，包围盒包含桌面等环境面时会偏大，建议用区域包围盒或两点测距取关键尺寸，并用卡尺标定校验。导出 ZIP 含 mesh.stl / mesh.obj / mesh.ply（毫米）、measurements.json 与照片。")
-                        .font(.caption).foregroundColor(.secondary)
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("扫描数据")
@@ -280,7 +328,15 @@ struct DataSheet: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
+    }
+
+    private func dimStat(_ label: String, _ mm: Double) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(String(format: "%.1f", mm))
+                .font(.system(.title2, design: .monospaced).weight(.semibold))
+            Text("\(label) · mm").font(.caption2).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func rangeRow(title: String, min: Binding<Double>, max: Binding<Double>) -> some View {
@@ -288,10 +344,10 @@ struct DataSheet: View {
             Text("\(title) 轴：\(String(format: "%.2f", min.wrappedValue)) – \(String(format: "%.2f", max.wrappedValue))")
                 .font(.caption)
             HStack {
-                Text("起").font(.caption)
-                Slider(value: min, in: 0...1)
-                Text("止").font(.caption)
-                Slider(value: max, in: 0...1)
+                Text("起").font(.caption).foregroundStyle(.secondary)
+                Slider(value: min, in: 0...1).tint(Theme.accent)
+                Text("止").font(.caption).foregroundStyle(.secondary)
+                Slider(value: max, in: 0...1).tint(Theme.accent)
             }
         }
     }
@@ -309,14 +365,16 @@ struct SessionsSheet: View {
         NavigationStack {
             List {
                 if sessions.isEmpty {
-                    Text("暂无保存的会话").foregroundColor(.secondary)
+                    ContentUnavailableView("暂无保存的会话",
+                                           systemImage: "folder",
+                                           description: Text("扫描后点「保存」，会话会出现在这里。"))
                 }
                 ForEach(sessions) { s in
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(s.name).bold()
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(s.name).fontWeight(.semibold)
                         Text("\(s.createdAt.formatted(date: .abbreviated, time: .shortened)) · \(s.vertexCount) 点 · \(s.faceCount) 面 · \(s.photoCount) 照片 · \(s.measurements.count) 测量")
-                            .font(.caption).foregroundColor(.secondary)
-                        HStack(spacing: 16) {
+                            .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 20) {
                             Button("载入") {
                                 vm.loadSession(s)
                                 isPresented = false
@@ -328,6 +386,7 @@ struct SessionsSheet: View {
                                     shareItems = [url]
                                 }
                             }
+                            Spacer()
                             Button("删除", role: .destructive) {
                                 SessionManager.delete(id: s.id)
                                 sessions = SessionManager.list()
@@ -350,6 +409,5 @@ struct SessionsSheet: View {
                 if let items = shareItems { ShareSheet(items: items) }
             }
         }
-        .preferredColorScheme(.dark)
     }
 }

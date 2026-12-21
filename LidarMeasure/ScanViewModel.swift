@@ -63,6 +63,15 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         return config
     }
 
+    /// 仅预览（无网格重建）：进界面即启动，避免黑屏；开始扫描时再切全功能配置
+    func startPreview() {
+        guard state == .idle, let view = arView else { return }
+        let config = ARWorldTrackingConfiguration()
+        config.planeDetection = [.horizontal, .vertical]
+        config.environmentTexturing = .none
+        view.session.run(config, options: [.resetTracking, .removeExistingAnchors])
+    }
+
     func startNewScan() {
         clearData()
         meta = ScanSessionMeta(name: meta.name, deviceModel: DeviceInfo.modelIdentifier)
@@ -86,10 +95,10 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
     }
 
     func clearAll() {
-        arView?.session.pause()
         clearData()
         state = .idle
         trackingMessage = "已清空，点「开始扫描」重新开始"
+        startPreview()
     }
 
     private func clearData() {
@@ -145,11 +154,9 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         lastStatsUpdate = now
         var v = 0, f = 0
         for (_, c) in chunks { v += c.vertexCount; f += c.faceCount }
-        DispatchQueue.main.async {
-            self.vertexCount = v
-            self.faceCount = f
-            self.planeCount = self.planeNodes.count
-        }
+        vertexCount = v
+        faceCount = f
+        planeCount = planeNodes.count
     }
 
     // MARK: - 包围盒
@@ -211,7 +218,7 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         guard let view = arView else { return nil }
         // 1) SceneKit 网格命中
         let hits = view.hitTest(screenPoint, options: [
-            SCNHitTestOption.searchMode: SCNHitTestSearchMode.all.rawValue,
+            SCNHitTestOption.searchMode: NSNumber(value: SCNHitTestSearchMode.all.rawValue),
             SCNHitTestOption.ignoreHiddenNodes: true
         ])
         for hit in hits {
@@ -299,20 +306,36 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
     // MARK: - 拍照
 
     func capturePhoto() {
-        guard let img = arView?.snapshot() else { return }
+        guard let view = arView, view.session.currentFrame != nil else {
+            trackingMessage = "相机尚未就绪，稍等再拍照"
+            return
+        }
+        let img = view.snapshot()
         photos.append(img)
         trackingMessage = "已拍第 \(photos.count) 张照片（随导出打包）"
     }
 
     // MARK: - 保存 / 导出
 
+    var hasExportableData: Bool {
+        vertexCount > 0 || !photos.isEmpty || !meta.measurements.isEmpty
+    }
+
     func saveSession() {
+        guard hasExportableData else {
+            trackingMessage = "暂无数据，先扫描或测距再保存"
+            return
+        }
         updateBoundingBox()
         SessionManager.save(meta: meta, mesh: mergedMesh(), photos: photos)
         trackingMessage = "会话已保存到本地"
     }
 
     func exportZipURL() -> URL? {
+        guard hasExportableData else {
+            trackingMessage = "暂无数据，先扫描或测距再导出"
+            return nil
+        }
         updateBoundingBox()
         meta.boundingBox = boundingBox
         meta.regionBoundingBox = regionBoundingBox
@@ -322,32 +345,34 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
     // MARK: - ARSessionDelegate（网格锚点）
 
     func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
-        for anchor in anchors {
-            if let mesh = anchor as? ARMeshAnchor { upsertMesh(mesh) }
+        let meshes = anchors.compactMap { $0 as? ARMeshAnchor }
+        guard !meshes.isEmpty else { return }
+        // 网格提取在回调线程做，共享状态写入统一切主线程，避免与 UI 读/清数据竞态崩溃
+        let extracted = meshes.map { ($0.identifier, Self.chunk(from: $0)) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            for (id, chunk) in extracted { self.storeChunk(id: id, chunk: chunk) }
+            self.refreshStats()
         }
-        refreshStats()
     }
 
     func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
-        for anchor in anchors {
-            if let mesh = anchor as? ARMeshAnchor { upsertMesh(mesh) }
-        }
-        refreshStats()
+        session(session, didAdd: anchors)
     }
 
     func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
-        for anchor in anchors {
-            if anchor is ARMeshAnchor {
-                chunks.removeValue(forKey: anchor.identifier)
-                meshNodes[anchor.identifier]?.removeFromParentNode()
-                meshNodes.removeValue(forKey: anchor.identifier)
+        let ids = anchors.map { $0.identifier }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            for id in ids {
+                self.chunks.removeValue(forKey: id)
+                self.meshNodes[id]?.removeFromParentNode()
+                self.meshNodes.removeValue(forKey: id)
+                self.planeNodes[id]?.removeFromParentNode()
+                self.planeNodes.removeValue(forKey: id)
             }
-            if anchor is ARPlaneAnchor {
-                planeNodes[anchor.identifier]?.removeFromParentNode()
-                planeNodes.removeValue(forKey: anchor.identifier)
-            }
+            self.refreshStats()
         }
-        refreshStats()
     }
 
     func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
@@ -376,27 +401,24 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         }
     }
 
-    private func upsertMesh(_ anchor: ARMeshAnchor) {
-        let chunk = Self.chunk(from: anchor)
-        chunks[anchor.identifier] = chunk
-        // 可视化节点更新节流：同一锚点最多 2 次/秒
+    /// 仅在主线程调用：写入网格数据并节流更新可视化节点
+    private func storeChunk(id: UUID, chunk: MeshChunk) {
+        chunks[id] = chunk
         let now = Date()
-        if let last = lastNodeUpdate[anchor.identifier], now.timeIntervalSince(last) < 0.5,
-           meshNodes[anchor.identifier] != nil {
+        if let last = lastNodeUpdate[id], now.timeIntervalSince(last) < 0.5,
+           meshNodes[id] != nil {
             return
         }
-        lastNodeUpdate[anchor.identifier] = now
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, let view = self.arView else { return }
-            let geometry = Self.scnGeometry(from: chunk)
-            if let node = self.meshNodes[anchor.identifier] {
-                node.geometry = geometry
-            } else {
-                let node = SCNNode(geometry: geometry)
-                node.name = "mesh-\(anchor.identifier.uuidString)"
-                view.scene.rootNode.addChildNode(node)
-                self.meshNodes[anchor.identifier] = node
-            }
+        lastNodeUpdate[id] = now
+        guard let view = arView else { return }
+        let geometry = Self.scnGeometry(from: chunk)
+        if let node = meshNodes[id] {
+            node.geometry = geometry
+        } else {
+            let node = SCNNode(geometry: geometry)
+            node.name = "mesh-\(id.uuidString)"
+            view.scene.rootNode.addChildNode(node)
+            meshNodes[id] = node
         }
     }
 
@@ -461,25 +483,36 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
     func renderer(_ renderer: SCNSceneRenderer, didAdd node: SCNNode, for anchor: ARAnchor) {
         guard let plane = anchor as? ARPlaneAnchor else { return }
         let planeNode = Self.makePlaneNode(plane)
-        planeNode.isHidden = !showPlanes
         node.addChildNode(planeNode)
-        planeNodes[anchor.identifier] = planeNode
-        refreshStats()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            planeNode.isHidden = !self.showPlanes
+            self.planeNodes[anchor.identifier] = planeNode
+            self.refreshStats()
+        }
     }
 
     func renderer(_ renderer: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
-        guard let plane = anchor as? ARPlaneAnchor,
-              let planeNode = planeNodes[anchor.identifier],
-              let scnPlane = planeNode.geometry as? SCNPlane else { return }
-        scnPlane.width = CGFloat(plane.planeExtent.width)
-        scnPlane.height = CGFloat(plane.planeExtent.height)
-        planeNode.position = SCNVector3(plane.center.x, 0, plane.center.z)
-        planeNode.isHidden = !showPlanes
+        guard let plane = anchor as? ARPlaneAnchor else { return }
+        let width = CGFloat(plane.planeExtent.width)
+        let height = CGFloat(plane.planeExtent.height)
+        let center = plane.center
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  let planeNode = self.planeNodes[anchor.identifier],
+                  let scnPlane = planeNode.geometry as? SCNPlane else { return }
+            scnPlane.width = width
+            scnPlane.height = height
+            planeNode.position = SCNVector3(center.x, 0, center.z)
+            planeNode.isHidden = !self.showPlanes
+        }
     }
 
     func renderer(_ renderer: SCNSceneRenderer, didRemove node: SCNNode, for anchor: ARAnchor) {
-        planeNodes.removeValue(forKey: anchor.identifier)
-        refreshStats()
+        DispatchQueue.main.async { [weak self] in
+            self?.planeNodes.removeValue(forKey: anchor.identifier)
+            self?.refreshStats()
+        }
     }
 
     static func makePlaneNode(_ plane: ARPlaneAnchor) -> SCNNode {
