@@ -10,6 +10,35 @@ enum ScanState {
     case paused    // 已暂停
 }
 
+/// 扫描引导：相机相对物体中心的 8 个方位扇区（0=开始扫描时的正前方，顺时针为右）
+enum GuidanceSector: Int, CaseIterable {
+    case front = 0, frontRight, right, backRight, back, backLeft, left, frontLeft
+    var label: String {
+        switch self {
+        case .front: return "前"
+        case .frontRight: return "右前"
+        case .right: return "右"
+        case .backRight: return "右后"
+        case .back: return "后"
+        case .backLeft: return "左后"
+        case .left: return "左"
+        case .frontLeft: return "左前"
+        }
+    }
+}
+
+/// 俯仰三档：相机在物体上方俯拍 / 平视 / 下方仰拍
+enum GuidanceElevation: Int, CaseIterable {
+    case top = 0, level, low
+    var label: String {
+        switch self {
+        case .top: return "俯拍"
+        case .level: return "平视"
+        case .low: return "仰拍"
+        }
+    }
+}
+
 final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNViewDelegate {
 
     @Published var state: ScanState = .idle
@@ -26,6 +55,24 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
     @Published var boundingBox: BoundingBoxMM? = nil
     @Published var regionBoundingBox: BoundingBoxMM? = nil
     @Published var showPlanes: Bool = true
+    /// 导出时仅保留区域框内网格（区域框存在时生效）
+    @Published var exportRegionOnly: Bool = true
+
+    // 扫描引导（frame 回调计算，主线程发布）
+    @Published var coveredSectors: Set<Int> = []
+    @Published var coveredElevations: Set<Int> = []
+    @Published var currentSector: Int? = nil
+    @Published var guidanceMessage: String = ""
+    @Published var guidanceDistanceM: Double? = nil
+
+    /// 覆盖率：8 方位 + 俯拍 + 平视共 10 项（仰拍受桌面限制不计入必需）
+    var coveragePercent: Int {
+        let done = coveredSectors.count
+            + (coveredElevations.contains(GuidanceElevation.top.rawValue) ? 1 : 0)
+            + (coveredElevations.contains(GuidanceElevation.level.rawValue) ? 1 : 0)
+        return done * 10
+    }
+    var coverageComplete: Bool { coveragePercent >= 100 }
 
     weak var arView: ARSCNView?
 
@@ -35,6 +82,18 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
     private var markerNodes: [SCNNode] = []
     private var lastNodeUpdate: [UUID: Date] = [:]
     private var lastStatsUpdate = Date.distantPast
+
+    // 引导内部状态：frame 回调在非主线程，统一用锁保护；中心点由主线程刷新后写入
+    private let guidanceLock = NSLock()
+    private var guidanceActive = false
+    private var guideCenter: SIMD3<Float>? = nil
+    private var referenceAzimuth: Float? = nil
+    private var coveredSectorSet: Set<Int> = []
+    private var coveredElevationSet: Set<Int> = []
+    private var lastGuidanceTime: TimeInterval = 0
+    private var lastCameraPosition: SIMD3<Float>? = nil
+    private var lastCameraTime: TimeInterval = 0
+    private var smoothedSpeed: Float = 0
 
     override init() {
         let fmt = DateFormatter()
@@ -77,12 +136,14 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         meta = ScanSessionMeta(name: meta.name, deviceModel: DeviceInfo.modelIdentifier)
         arView?.session.run(makeConfiguration(), options: [.resetTracking, .removeExistingAnchors])
         state = .scanning
+        setGuidanceActive(true)
         trackingMessage = "缓慢绕物体移动，保持 0.3–1.5 米距离"
     }
 
     func pauseScan() {
         arView?.session.pause()
         state = .paused
+        setGuidanceActive(false)
         trackingMessage = "已暂停，可测距/拍照/导出，或继续扫描"
         refreshStats(force: true)
         updateBoundingBox()
@@ -91,6 +152,7 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
     func resumeScan() {
         arView?.session.run(makeConfiguration(), options: [])
         state = .scanning
+        setGuidanceActive(true)
         trackingMessage = "继续扫描中"
     }
 
@@ -118,10 +180,62 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         meta.calibrations = []
         meta.boundingBox = nil
         meta.regionBoundingBox = nil
+        resetGuidance()
+    }
+
+    private func setGuidanceActive(_ active: Bool) {
+        guidanceLock.lock()
+        guidanceActive = active
+        if !active { smoothedSpeed = 0; lastCameraPosition = nil }
+        guidanceLock.unlock()
+    }
+
+    private func resetGuidance() {
+        guidanceLock.lock()
+        guidanceActive = false
+        guideCenter = nil
+        referenceAzimuth = nil
+        coveredSectorSet = []
+        coveredElevationSet = []
+        lastCameraPosition = nil
+        smoothedSpeed = 0
+        guidanceLock.unlock()
+        coveredSectors = []
+        coveredElevations = []
+        currentSector = nil
+        guidanceMessage = ""
+        guidanceDistanceM = nil
+    }
+
+    /// 主线程调用：刷新引导中心（区域框中心优先，其次网格采样质心）
+    private func refreshGuideCenter() {
+        var center: SIMD3<Float>? = nil
+        if let box = regionBoundingBox {
+            center = SIMD3<Float>(Float((box.minX + box.maxX) / 2000),
+                                  Float((box.minY + box.maxY) / 2000),
+                                  Float((box.minZ + box.maxZ) / 2000))
+        } else if !chunks.isEmpty {
+            var sum = SIMD3<Float>.zero
+            var sampled = 0
+            for (_, chunk) in chunks {
+                let stride = max(1, chunk.vertexCount / 500)
+                var i = 0
+                while i < chunk.vertexCount {
+                    sum += chunk.vertex(at: i)
+                    sampled += 1
+                    i += stride
+                }
+            }
+            if sampled > 0 { center = sum / Float(sampled) }
+        }
+        guidanceLock.lock()
+        guideCenter = center
+        guidanceLock.unlock()
     }
 
     func loadSession(_ saved: ScanSessionMeta) {
         arView?.session.pause()
+        setGuidanceActive(false)
         clearData()
         meta = saved
         let mesh = SessionManager.loadMesh(id: saved.id)
@@ -157,6 +271,7 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         vertexCount = v
         faceCount = f
         planeCount = planeNodes.count
+        refreshGuideCenter()
     }
 
     // MARK: - 包围盒
@@ -185,6 +300,7 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         box?.isRegion = true
         regionBoundingBox = box
         meta.regionBoundingBox = box
+        refreshGuideCenter()
     }
 
     static func boundingBox(of mesh: MergedMesh,
@@ -339,7 +455,23 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         updateBoundingBox()
         meta.boundingBox = boundingBox
         meta.regionBoundingBox = regionBoundingBox
-        return SessionManager.makeExportZip(meta: meta, mesh: mergedMesh(), photos: photos)
+        let mesh = mergedMesh()
+        if exportRegionOnly, let region = regionBoundingBox, !mesh.isEmpty {
+            let cropped = MeshExporter.crop(mesh: mesh, region: region)
+            guard cropped.faceCount > 0 else {
+                trackingMessage = "区域框内没有网格，请调整区域或关闭「仅导出区域内」"
+                return nil
+            }
+        }
+        guard let url = SessionManager.makeExportZip(meta: meta, mesh: mesh, photos: photos,
+                                                     cropToRegion: exportRegionOnly) else {
+            trackingMessage = "导出失败：区域框内没有网格，请调整区域后重试"
+            return nil
+        }
+        if exportRegionOnly && regionBoundingBox != nil {
+            trackingMessage = "已导出（仅区域框内网格）"
+        }
+        return url
     }
 
     // MARK: - ARSessionDelegate（网格锚点）
@@ -373,6 +505,114 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
             }
             self.refreshStats()
         }
+    }
+
+    /// 扫描引导：约 5Hz 计算相机方位/俯仰/距离/速度，覆盖集合在锁内更新后发布到主线程
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        let now = frame.timestamp
+        guidanceLock.lock()
+        guard guidanceActive, now - lastGuidanceTime >= 0.2 else {
+            guidanceLock.unlock()
+            return
+        }
+        lastGuidanceTime = now
+
+        let camTransform = frame.camera.transform
+        let camPos = SIMD3<Float>(camTransform.columns.3.x,
+                                  camTransform.columns.3.y,
+                                  camTransform.columns.3.z)
+        // 移动速度（帧间差，平滑）
+        if let lastPos = lastCameraPosition, now > lastCameraTime {
+            let instant = simd_distance(camPos, lastPos) / Float(now - lastCameraTime)
+            smoothedSpeed = smoothedSpeed * 0.6 + instant * 0.4
+        }
+        lastCameraPosition = camPos
+        lastCameraTime = now
+        let speed = smoothedSpeed
+
+        // 中心：已扫网格质心/区域框中心；无数据时取相机前方 0.5m
+        let center: SIMD3<Float>
+        let hasRealCenter: Bool
+        if let c = guideCenter {
+            center = c; hasRealCenter = true
+        } else {
+            let forward = -SIMD3<Float>(camTransform.columns.2.x,
+                                        camTransform.columns.2.y,
+                                        camTransform.columns.2.z)
+            center = camPos + forward * 0.5
+            hasRealCenter = false
+        }
+        let rel = camPos - center
+        let distance = simd_length(rel)
+        let azimuth = atan2(rel.x, rel.z)
+        if referenceAzimuth == nil && hasRealCenter { referenceAzimuth = azimuth }
+        let reference = referenceAzimuth ?? azimuth
+        var diff = azimuth - reference
+        while diff > .pi { diff -= 2 * .pi }
+        while diff < -.pi { diff += 2 * .pi }
+        let sectorIndex = ((Int((diff / (.pi / 4)).rounded()) % 8) + 8) % 8
+
+        // 俯仰：相机相对中心的高度角
+        let elevationAngle = distance > 0.01 ? asin(max(-1, min(1, rel.y / distance))) : 0
+        let elevation: GuidanceElevation = elevationAngle > 0.44 ? .top
+            : (elevationAngle < -0.26 ? .low : .level)
+
+        if hasRealCenter && distance >= 0.15 && distance <= 2.0 {
+            coveredSectorSet.insert(sectorIndex)
+            coveredElevationSet.insert(elevation.rawValue)
+        }
+        let sectorsSnapshot = coveredSectorSet
+        let elevationsSnapshot = coveredElevationSet
+        guidanceLock.unlock()
+
+        // 动态提示（优先级：太快 > 距离 > 缺失方位 > 缺俯拍 > 完整）
+        let message: String
+        let missing = GuidanceSector.allCases.filter { !sectorsSnapshot.contains($0.rawValue) }
+        let hasTop = elevationsSnapshot.contains(GuidanceElevation.top.rawValue)
+        let hasLevel = elevationsSnapshot.contains(GuidanceElevation.level.rawValue)
+        if speed > 0.6 {
+            message = "移动太快，放慢速度"
+        } else if hasRealCenter && distance > 1.2 {
+            message = "距离太远，靠近到 0.5 米左右"
+        } else if hasRealCenter && distance < 0.25 {
+            message = "距离太近，退后一点"
+        } else if !hasRealCenter {
+            message = "对准物体，缓慢开始绕行"
+        } else if missing.isEmpty && hasTop && hasLevel {
+            message = "覆盖完整，可以暂停了"
+        } else if let nearest = missing.min(by: {
+            abs(Self.sectorAngularDistance(from: sectorIndex, to: $0.rawValue))
+                < abs(Self.sectorAngularDistance(from: sectorIndex, to: $1.rawValue))
+        }) {
+            let steps = Self.sectorAngularDistance(from: sectorIndex, to: nearest.rawValue)
+            var text = steps == 0 ? "在此方位停留补扫\(nearest.label)方"
+                : "\(steps > 0 ? "向右移动" : "向左移动")补扫\(nearest.label)方"
+            if !hasTop { text += "，记得再俯拍顶部" }
+            message = text
+        } else if !hasTop {
+            message = "还差顶部：抬高手机俯拍"
+        } else if !hasLevel {
+            message = "还差平视一圈：降低手机与物体同高"
+        } else {
+            message = "覆盖完整，可以暂停了"
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.coveredSectors = sectorsSnapshot
+            self.coveredElevations = elevationsSnapshot
+            self.currentSector = sectorIndex
+            self.guidanceDistanceM = hasRealCenter ? Double(distance) : nil
+            self.guidanceMessage = message
+        }
+    }
+
+    /// 扇区最短有向距离（步数，正=顺时针/向右）
+    static func sectorAngularDistance(from: Int, to: Int) -> Int {
+        var d = (to - from) % 8
+        if d > 4 { d -= 8 }
+        if d < -4 { d += 8 }
+        return d
     }
 
     func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {

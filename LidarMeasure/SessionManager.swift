@@ -81,16 +81,33 @@ enum SessionManager {
     }
 
     /// 生成导出 ZIP（mesh 三格式 + measurements.json + 照片），返回临时文件 URL
-    static func makeExportZip(meta: ScanSessionMeta, mesh: MergedMesh, photos: [UIImage]) -> URL? {
+    /// cropToRegion 为 true 且 meta 带区域包围盒时，只导出区域框内的三角形；
+    /// 裁剪后为空返回 nil（调用方负责提示用户），不生成空文件。
+    static func makeExportZip(meta: ScanSessionMeta, mesh: MergedMesh, photos: [UIImage],
+                              cropToRegion: Bool = true) -> URL? {
+        var exportMesh = mesh
+        var crop = ExportCropInfo(cropped: false,
+                                  faceCountBefore: mesh.faceCount,
+                                  faceCountAfter: mesh.faceCount,
+                                  vertexCountBefore: mesh.vertexCount,
+                                  vertexCountAfter: mesh.vertexCount)
+        if cropToRegion, let region = meta.regionBoundingBox, !mesh.isEmpty {
+            let croppedMesh = MeshExporter.crop(mesh: mesh, region: region)
+            guard croppedMesh.faceCount > 0 else { return nil }
+            exportMesh = croppedMesh
+            crop.cropped = true
+            crop.faceCountAfter = croppedMesh.faceCount
+            crop.vertexCountAfter = croppedMesh.vertexCount
+        }
         var m = meta
-        m.vertexCount = mesh.vertexCount
-        m.faceCount = mesh.faceCount
+        m.vertexCount = exportMesh.vertexCount
+        m.faceCount = exportMesh.faceCount
         m.photoCount = photos.count
         var files: [(name: String, data: Data)] = [
-            ("mesh.stl", MeshExporter.stlData(mesh: mesh)),
-            ("mesh.obj", MeshExporter.objData(mesh: mesh)),
-            ("mesh.ply", MeshExporter.plyData(mesh: mesh)),
-            ("measurements.json", MeshExporter.measurementsJSON(meta: m))
+            ("mesh.stl", MeshExporter.stlData(mesh: exportMesh)),
+            ("mesh.obj", MeshExporter.objData(mesh: exportMesh)),
+            ("mesh.ply", MeshExporter.plyData(mesh: exportMesh)),
+            ("measurements.json", MeshExporter.measurementsJSON(meta: m, crop: crop))
         ]
         for (i, img) in photos.enumerated() {
             if let jpg = img.jpegData(compressionQuality: 0.9) {

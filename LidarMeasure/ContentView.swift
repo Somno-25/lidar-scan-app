@@ -32,6 +32,7 @@ struct ContentView: View {
                 topCard
                 Spacer()
                 if measureMode { measureHint }
+                if vm.state != .idle { guidanceBar }
                 bottomBar
             }
             .padding(.horizontal, 16)
@@ -133,6 +134,58 @@ struct ContentView: View {
             .padding(.horizontal, 16).padding(.vertical, 9)
             .background(.regularMaterial, in: Capsule())
             .overlay(Capsule().strokeBorder(Theme.accent.opacity(0.5), lineWidth: 1))
+    }
+
+    // MARK: 扫描引导条（8 方位环 + 俯仰 + 覆盖率）
+    private var guidanceBar: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                ForEach(GuidanceSector.allCases, id: \.rawValue) { sector in
+                    let angle = Double(sector.rawValue) * .pi / 4
+                    let covered = vm.coveredSectors.contains(sector.rawValue)
+                    let isCurrent = vm.currentSector == sector.rawValue
+                    Text(sector.label)
+                        .font(.caption2.weight(isCurrent ? .bold : .regular))
+                        .foregroundStyle(covered ? Color.white : Color.secondary)
+                        .frame(width: 30, height: 20)
+                        .background(covered ? Theme.accent : Color.primary.opacity(0.07),
+                                    in: Capsule())
+                        .overlay(Capsule().strokeBorder(
+                            isCurrent ? Theme.accent : Color.clear, lineWidth: 1.5))
+                        .offset(x: CGFloat(sin(angle)) * 44, y: CGFloat(-cos(angle)) * 30)
+                }
+                Text("\(vm.coveragePercent)%")
+                    .font(.system(.caption, design: .monospaced).weight(.bold))
+                    .foregroundStyle(vm.coverageComplete ? Theme.accent : Color.primary)
+            }
+            .frame(width: 118, height: 82)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(vm.guidanceMessage.isEmpty ? "缓慢绕物体移动" : vm.guidanceMessage)
+                    .font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    ForEach(GuidanceElevation.allCases, id: \.rawValue) { elevation in
+                        let covered = vm.coveredElevations.contains(elevation.rawValue)
+                        Label(elevation.label,
+                              systemImage: covered ? "checkmark.circle.fill" : "circle")
+                            .font(.caption2)
+                            .foregroundStyle(covered ? Theme.accent : Color.secondary)
+                    }
+                    if let d = vm.guidanceDistanceM {
+                        Text(String(format: "距离 %.2f m", d))
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
+            .strokeBorder(vm.coverageComplete ? Theme.accent.opacity(0.6) : Theme.hairline,
+                          lineWidth: 1))
     }
 
     // MARK: 底部工具栏
@@ -316,6 +369,17 @@ struct DataSheet: View {
                     .onDelete { offsets in vm.meta.calibrations.remove(atOffsets: offsets) }
                 }
 
+                Section("导出") {
+                    Toggle("仅导出区域内", isOn: $vm.exportRegionOnly)
+                        .tint(Theme.accent)
+                    Text(vm.regionBoundingBox == nil
+                         ? "尚未设置区域包围盒，导出为全量网格。先在上方按区域计算，导出时即可只保留框内部分，桌面等环境面不会进 STL。"
+                         : (vm.exportRegionOnly
+                            ? "导出 STL/OBJ/PLY 只保留区域框内的三角形，measurements.json 会注明裁剪前后面数。"
+                            : "导出全量网格，包含区域框外的桌面等环境面。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
                 Section("说明") {
                     Text("LiDAR 网格精度约 ±10mm，包围盒包含桌面等环境面时会偏大，建议用区域包围盒或两点测距取关键尺寸，并用卡尺标定校验。导出 ZIP 含 mesh.stl / mesh.obj / mesh.ply（毫米）、measurements.json 与照片。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -360,6 +424,7 @@ struct SessionsSheet: View {
     @Binding var isPresented: Bool
     @State private var sessions: [ScanSessionMeta] = []
     @State private var shareItems: [Any]? = nil
+    @State private var exportFailed = false
 
     var body: some View {
         NavigationStack {
@@ -382,8 +447,12 @@ struct SessionsSheet: View {
                             Button("导出") {
                                 let mesh = SessionManager.loadMesh(id: s.id)
                                 let photos = SessionManager.loadPhotos(id: s.id)
-                                if let url = SessionManager.makeExportZip(meta: s, mesh: mesh, photos: photos) {
+                                if let url = SessionManager.makeExportZip(
+                                    meta: s, mesh: mesh, photos: photos,
+                                    cropToRegion: vm.exportRegionOnly) {
                                     shareItems = [url]
+                                } else {
+                                    exportFailed = true
                                 }
                             }
                             Spacer()
@@ -407,6 +476,11 @@ struct SessionsSheet: View {
             .sheet(isPresented: Binding(get: { shareItems != nil },
                                          set: { if !$0 { shareItems = nil } })) {
                 if let items = shareItems { ShareSheet(items: items) }
+            }
+            .alert("导出失败", isPresented: $exportFailed) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text("区域框内没有网格。载入该会话调整区域，或在「数据」页关闭「仅导出区域内」后重试。")
             }
         }
     }

@@ -1,7 +1,41 @@
 import Foundation
 import simd
 
+/// 导出裁剪信息，写入 measurements.json
+struct ExportCropInfo {
+    var cropped: Bool = false
+    var faceCountBefore: Int = 0
+    var faceCountAfter: Int = 0
+    var vertexCountBefore: Int = 0
+    var vertexCountAfter: Int = 0
+}
+
 enum MeshExporter {
+
+    /// 按区域包围盒（毫米）裁剪：三角形质心在框内才保留，并重映射顶点索引
+    static func crop(mesh: MergedMesh, region: BoundingBoxMM) -> MergedMesh {
+        var out = MergedMesh()
+        var remap: [UInt32: UInt32] = [:]
+        func mappedIndex(_ old: UInt32) -> UInt32 {
+            if let existing = remap[old] { return existing }
+            let v = mesh.vertex(at: Int(old))
+            let newIndex = UInt32(out.vertexCount)
+            out.vertices.append(contentsOf: [v.x, v.y, v.z])
+            remap[old] = newIndex
+            return newIndex
+        }
+        for f in 0..<mesh.faceCount {
+            let ia = mesh.indices[f * 3], ib = mesh.indices[f * 3 + 1], ic = mesh.indices[f * 3 + 2]
+            let a = mesh.vertex(at: Int(ia)), b = mesh.vertex(at: Int(ib)), c = mesh.vertex(at: Int(ic))
+            let centroidMM = (a + b + c) / 3 * 1000
+            let inside = Double(centroidMM.x) >= region.minX && Double(centroidMM.x) <= region.maxX
+                && Double(centroidMM.y) >= region.minY && Double(centroidMM.y) <= region.maxY
+                && Double(centroidMM.z) >= region.minZ && Double(centroidMM.z) <= region.maxZ
+            guard inside else { continue }
+            out.indices.append(contentsOf: [mappedIndex(ia), mappedIndex(ib), mappedIndex(ic)])
+        }
+        return out
+    }
 
     // MARK: STL 二进制（单位：毫米）
     static func stlData(mesh: MergedMesh) -> Data {
@@ -59,7 +93,7 @@ enum MeshExporter {
     }
 
     // MARK: measurements.json
-    static func measurementsJSON(meta: ScanSessionMeta) -> Data {
+    static func measurementsJSON(meta: ScanSessionMeta, crop: ExportCropInfo = ExportCropInfo()) -> Data {
         struct BBox: Codable {
             var minMM: [Double]; var maxMM: [Double]; var sizeMM: [Double]; var isRegion: Bool
         }
@@ -77,6 +111,11 @@ enum MeshExporter {
             var regionBoundingBox: BBox?
             var measurements: [Measurement]
             var calibrations: [Calibration]
+            var cropped: Bool
+            var faceCountBeforeCrop: Int
+            var faceCountAfterCrop: Int
+            var vertexCountBeforeCrop: Int
+            var vertexCountAfterCrop: Int
             var note: String
         }
         func box(_ b: BoundingBoxMM?) -> BBox? {
@@ -101,6 +140,11 @@ enum MeshExporter {
             regionBoundingBox: box(meta.regionBoundingBox),
             measurements: meta.measurements,
             calibrations: meta.calibrations,
+            cropped: crop.cropped,
+            faceCountBeforeCrop: crop.faceCountBefore,
+            faceCountAfterCrop: crop.faceCountAfter,
+            vertexCountBeforeCrop: crop.vertexCountBefore,
+            vertexCountAfterCrop: crop.vertexCountAfter,
             note: "LiDAR mesh accuracy approx +/-10mm. Verify critical dimensions with calipers."
         )
         let enc = JSONEncoder()
