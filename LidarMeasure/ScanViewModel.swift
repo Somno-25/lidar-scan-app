@@ -423,7 +423,7 @@ final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNV
         let fBuffer = faceSource.buffer.contents()
         for f in 0..<faceCount {
             for k in 0..<3 {
-                let offset = f * faceSource.indexCountPerFace * faceSource.bytesPerIndex
+                let offset = f * 3 * faceSource.bytesPerIndex
                     + k * faceSource.bytesPerIndex
                 let ptr = fBuffer.advanced(by: offset)
                 if faceSource.bytesPerIndex == 4 {
