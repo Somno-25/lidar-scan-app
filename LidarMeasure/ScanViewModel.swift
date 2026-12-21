@@ -1,0 +1,505 @@
+import Foundation
+import ARKit
+import SceneKit
+import UIKit
+import simd
+
+enum ScanState {
+    case idle      // 未开始
+    case scanning  // 扫描中
+    case paused    // 已暂停
+}
+
+final class ScanViewModel: NSObject, ObservableObject, ARSessionDelegate, ARSCNViewDelegate {
+
+    @Published var state: ScanState = .idle
+    @Published var vertexCount: Int = 0
+    @Published var faceCount: Int = 0
+    @Published var planeCount: Int = 0
+    @Published var trackingMessage: String = "点「开始扫描」对准物体缓慢绕行"
+    @Published var lidarSupported: Bool = true
+
+    @Published var meta: ScanSessionMeta
+    @Published var photos: [UIImage] = []
+    @Published var pendingPoint: SIMD3<Float>? = nil   // 测距第一个点
+    @Published var lastDistanceMM: Double? = nil
+    @Published var boundingBox: BoundingBoxMM? = nil
+    @Published var regionBoundingBox: BoundingBoxMM? = nil
+    @Published var showPlanes: Bool = true
+
+    weak var arView: ARSCNView?
+
+    private var chunks: [UUID: MeshChunk] = [:]
+    private var meshNodes: [UUID: SCNNode] = [:]
+    private var planeNodes: [UUID: SCNNode] = [:]
+    private var markerNodes: [SCNNode] = []
+    private var lastNodeUpdate: [UUID: Date] = [:]
+    private var lastStatsUpdate = Date.distantPast
+
+    override init() {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd-HHmm"
+        meta = ScanSessionMeta(name: "扫描-\(fmt.string(from: Date()))",
+                               deviceModel: DeviceInfo.modelIdentifier)
+        super.init()
+        lidarSupported = ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification)
+            || ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
+    }
+
+    // MARK: - 会话控制
+
+    private func makeConfiguration() -> ARWorldTrackingConfiguration {
+        let config = ARWorldTrackingConfiguration()
+        config.planeDetection = [.horizontal, .vertical]
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+            config.sceneReconstruction = .meshWithClassification
+        } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            config.sceneReconstruction = .mesh
+        }
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            config.frameSemantics.insert(.sceneDepth)
+        }
+        config.environmentTexturing = .none
+        return config
+    }
+
+    func startNewScan() {
+        clearData()
+        meta = ScanSessionMeta(name: meta.name, deviceModel: DeviceInfo.modelIdentifier)
+        arView?.session.run(makeConfiguration(), options: [.resetTracking, .removeExistingAnchors])
+        state = .scanning
+        trackingMessage = "缓慢绕物体移动，保持 0.3–1.5 米距离"
+    }
+
+    func pauseScan() {
+        arView?.session.pause()
+        state = .paused
+        trackingMessage = "已暂停，可测距/拍照/导出，或继续扫描"
+        refreshStats(force: true)
+        updateBoundingBox()
+    }
+
+    func resumeScan() {
+        arView?.session.run(makeConfiguration(), options: [])
+        state = .scanning
+        trackingMessage = "继续扫描中"
+    }
+
+    func clearAll() {
+        arView?.session.pause()
+        clearData()
+        state = .idle
+        trackingMessage = "已清空，点「开始扫描」重新开始"
+    }
+
+    private func clearData() {
+        chunks.removeAll()
+        for (_, n) in meshNodes { n.removeFromParentNode() }
+        meshNodes.removeAll()
+        for (_, n) in planeNodes { n.removeFromParentNode() }
+        planeNodes.removeAll()
+        clearMarkers()
+        photos = []
+        pendingPoint = nil
+        lastDistanceMM = nil
+        boundingBox = nil
+        regionBoundingBox = nil
+        vertexCount = 0; faceCount = 0; planeCount = 0
+        meta.measurements = []
+        meta.calibrations = []
+        meta.boundingBox = nil
+        meta.regionBoundingBox = nil
+    }
+
+    func loadSession(_ saved: ScanSessionMeta) {
+        arView?.session.pause()
+        clearData()
+        meta = saved
+        let mesh = SessionManager.loadMesh(id: saved.id)
+        if !mesh.isEmpty {
+            chunks[UUID()] = MeshChunk(vertices: mesh.vertices, indices: mesh.indices)
+        }
+        photos = SessionManager.loadPhotos(id: saved.id)
+        boundingBox = saved.boundingBox
+        regionBoundingBox = saved.regionBoundingBox
+        state = .paused
+        trackingMessage = "已载入保存的会话（网格仅供导出/查看，不再叠加 AR）"
+        refreshStats(force: true)
+    }
+
+    // MARK: - 网格合并与统计
+
+    func mergedMesh() -> MergedMesh {
+        var out = MergedMesh()
+        for (_, chunk) in chunks {
+            let base = UInt32(out.vertexCount)
+            out.vertices.append(contentsOf: chunk.vertices)
+            out.indices.append(contentsOf: chunk.indices.map { $0 + base })
+        }
+        return out
+    }
+
+    private func refreshStats(force: Bool = false) {
+        let now = Date()
+        if !force && now.timeIntervalSince(lastStatsUpdate) < 0.5 { return }
+        lastStatsUpdate = now
+        var v = 0, f = 0
+        for (_, c) in chunks { v += c.vertexCount; f += c.faceCount }
+        DispatchQueue.main.async {
+            self.vertexCount = v
+            self.faceCount = f
+            self.planeCount = self.planeNodes.count
+        }
+    }
+
+    // MARK: - 包围盒
+
+    func updateBoundingBox() {
+        let mesh = mergedMesh()
+        boundingBox = Self.boundingBox(of: mesh, region: nil)
+        meta.boundingBox = boundingBox
+    }
+
+    /// region: 各轴 0...1 比例范围（相对整体包围盒），手动选区域
+    func updateRegionBoundingBox(xRange: ClosedRange<Double>,
+                                 yRange: ClosedRange<Double>,
+                                 zRange: ClosedRange<Double>) {
+        let mesh = mergedMesh()
+        guard let full = Self.boundingBox(of: mesh, region: nil) else { return }
+        let region = (
+            minX: full.minX + xRange.lowerBound * full.sizeX,
+            maxX: full.minX + xRange.upperBound * full.sizeX,
+            minY: full.minY + yRange.lowerBound * full.sizeY,
+            maxY: full.minY + yRange.upperBound * full.sizeY,
+            minZ: full.minZ + zRange.lowerBound * full.sizeZ,
+            maxZ: full.minZ + zRange.upperBound * full.sizeZ
+        )
+        var box = Self.boundingBox(of: mesh, region: region)
+        box?.isRegion = true
+        regionBoundingBox = box
+        meta.regionBoundingBox = box
+    }
+
+    static func boundingBox(of mesh: MergedMesh,
+                            region: (minX: Double, maxX: Double, minY: Double, maxY: Double, minZ: Double, maxZ: Double)?)
+        -> BoundingBoxMM? {
+        guard !mesh.isEmpty else { return nil }
+        var minV = SIMD3<Double>(Double.greatestFiniteMagnitude, Double.greatestFiniteMagnitude, Double.greatestFiniteMagnitude)
+        var maxV = SIMD3<Double>(-Double.greatestFiniteMagnitude, -Double.greatestFiniteMagnitude, -Double.greatestFiniteMagnitude)
+        var found = false
+        for i in 0..<mesh.vertexCount {
+            let v = mesh.vertex(at: i)
+            let p = SIMD3<Double>(Double(v.x) * 1000, Double(v.y) * 1000, Double(v.z) * 1000)
+            if let r = region {
+                if p.x < r.minX || p.x > r.maxX || p.y < r.minY || p.y > r.maxY || p.z < r.minZ || p.z > r.maxZ {
+                    continue
+                }
+            }
+            found = true
+            minV = simd_min(minV, p)
+            maxV = simd_max(maxV, p)
+        }
+        guard found else { return nil }
+        return BoundingBoxMM(minX: minV.x, minY: minV.y, minZ: minV.z,
+                             maxX: maxV.x, maxY: maxV.y, maxZ: maxV.z)
+    }
+
+    // MARK: - 测距
+
+    /// 在屏幕点处拾取世界坐标：优先网格命中，其次平面/特征点射线
+    func pickPoint(at screenPoint: CGPoint) -> SIMD3<Float>? {
+        guard let view = arView else { return nil }
+        // 1) SceneKit 网格命中
+        let hits = view.hitTest(screenPoint, options: [
+            SCNHitTestOption.searchMode: SCNHitTestSearchMode.all.rawValue,
+            SCNHitTestOption.ignoreHiddenNodes: true
+        ])
+        for hit in hits {
+            // 只认网格节点（名字以 mesh- 开头）
+            var node: SCNNode? = hit.node
+            var isMesh = false
+            while let n = node {
+                if let name = n.name, name.hasPrefix("mesh-") { isMesh = true; break }
+                node = n.parent
+            }
+            if isMesh {
+                let w = hit.worldCoordinates
+                return SIMD3<Float>(w.x, w.y, w.z)
+            }
+        }
+        // 2) ARKit 射线：平面几何 / 估计平面
+        if let query = view.raycastQuery(from: screenPoint, allowing: .existingPlaneGeometry, alignment: .any),
+           let result = view.session.raycast(query).first {
+            let t = result.worldTransform.columns.3
+            return SIMD3<Float>(t.x, t.y, t.z)
+        }
+        if let query = view.raycastQuery(from: screenPoint, allowing: .estimatedPlane, alignment: .any),
+           let result = view.session.raycast(query).first {
+            let t = result.worldTransform.columns.3
+            return SIMD3<Float>(t.x, t.y, t.z)
+        }
+        return nil
+    }
+
+    /// 点选测距：第一次记起点，第二次算距离并返回（由 UI 命名保存）
+    func tapForMeasurement(at screenPoint: CGPoint) -> (a: SIMD3<Float>, b: SIMD3<Float>, mm: Double)? {
+        guard let p = pickPoint(at: screenPoint) else {
+            trackingMessage = "没拾取到表面，请对准已扫网格再点"
+            return nil
+        }
+        addMarker(at: p)
+        if let a = pendingPoint {
+            let mm = Double(simd_distance(a, p)) * 1000
+            lastDistanceMM = mm
+            pendingPoint = nil
+            trackingMessage = String(format: "距离 %.1f mm，可命名保存", mm)
+            return (a, p, mm)
+        } else {
+            pendingPoint = p
+            lastDistanceMM = nil
+            trackingMessage = "已选起点，再点第二个点"
+            return nil
+        }
+    }
+
+    func saveMeasurement(name: String, a: SIMD3<Float>, b: SIMD3<Float>, mm: Double) {
+        let m = Measurement(name: name.isEmpty ? "测量\(meta.measurements.count + 1)" : name,
+                            pointA: [Double(a.x), Double(a.y), Double(a.z)],
+                            pointB: [Double(b.x), Double(b.y), Double(b.z)],
+                            distanceMM: mm)
+        meta.measurements.append(m)
+    }
+
+    func addCalibration(measurement: Measurement, knownMM: Double) {
+        guard knownMM > 0 else { return }
+        let err = (measurement.distanceMM - knownMM) / knownMM * 100
+        meta.calibrations.append(Calibration(measurementName: measurement.name,
+                                             knownMM: knownMM,
+                                             measuredMM: measurement.distanceMM,
+                                             errorPercent: err))
+    }
+
+    private func addMarker(at p: SIMD3<Float>) {
+        let sphere = SCNSphere(radius: 0.006)
+        sphere.firstMaterial?.diffuse.contents = UIColor.systemYellow
+        sphere.firstMaterial?.lightingModel = .constant
+        let node = SCNNode(geometry: sphere)
+        node.position = SCNVector3(p.x, p.y, p.z)
+        node.name = "marker"
+        arView?.scene.rootNode.addChildNode(node)
+        markerNodes.append(node)
+    }
+
+    func clearMarkers() {
+        for n in markerNodes { n.removeFromParentNode() }
+        markerNodes.removeAll()
+        pendingPoint = nil
+    }
+
+    // MARK: - 拍照
+
+    func capturePhoto() {
+        guard let img = arView?.snapshot() else { return }
+        photos.append(img)
+        trackingMessage = "已拍第 \(photos.count) 张照片（随导出打包）"
+    }
+
+    // MARK: - 保存 / 导出
+
+    func saveSession() {
+        updateBoundingBox()
+        SessionManager.save(meta: meta, mesh: mergedMesh(), photos: photos)
+        trackingMessage = "会话已保存到本地"
+    }
+
+    func exportZipURL() -> URL? {
+        updateBoundingBox()
+        meta.boundingBox = boundingBox
+        meta.regionBoundingBox = regionBoundingBox
+        return SessionManager.makeExportZip(meta: meta, mesh: mergedMesh(), photos: photos)
+    }
+
+    // MARK: - ARSessionDelegate（网格锚点）
+
+    func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        for anchor in anchors {
+            if let mesh = anchor as? ARMeshAnchor { upsertMesh(mesh) }
+        }
+        refreshStats()
+    }
+
+    func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        for anchor in anchors {
+            if let mesh = anchor as? ARMeshAnchor { upsertMesh(mesh) }
+        }
+        refreshStats()
+    }
+
+    func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
+        for anchor in anchors {
+            if anchor is ARMeshAnchor {
+                chunks.removeValue(forKey: anchor.identifier)
+                meshNodes[anchor.identifier]?.removeFromParentNode()
+                meshNodes.removeValue(forKey: anchor.identifier)
+            }
+            if anchor is ARPlaneAnchor {
+                planeNodes[anchor.identifier]?.removeFromParentNode()
+                planeNodes.removeValue(forKey: anchor.identifier)
+            }
+        }
+        refreshStats()
+    }
+
+    func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
+        DispatchQueue.main.async {
+            switch camera.trackingState {
+            case .normal:
+                if self.state == .scanning { self.trackingMessage = "扫描中，缓慢绕行覆盖各面" }
+            case .limited(let reason):
+                switch reason {
+                case .initializing: self.trackingMessage = "正在初始化，请缓慢移动手机"
+                case .excessiveMotion: self.trackingMessage = "移动太快，请放慢"
+                case .insufficientFeatures: self.trackingMessage = "特征不足，对准有纹理的表面"
+                case .relocalizing: self.trackingMessage = "正在重定位…"
+                @unknown default: self.trackingMessage = "追踪受限"
+                }
+            case .notAvailable:
+                self.trackingMessage = "追踪不可用"
+            }
+        }
+    }
+
+    func session(_ session: ARSession, didFailWithError error: Error) {
+        DispatchQueue.main.async {
+            self.trackingMessage = "AR 出错：\(error.localizedDescription)"
+            self.state = .paused
+        }
+    }
+
+    private func upsertMesh(_ anchor: ARMeshAnchor) {
+        let chunk = Self.chunk(from: anchor)
+        chunks[anchor.identifier] = chunk
+        // 可视化节点更新节流：同一锚点最多 2 次/秒
+        let now = Date()
+        if let last = lastNodeUpdate[anchor.identifier], now.timeIntervalSince(last) < 0.5,
+           meshNodes[anchor.identifier] != nil {
+            return
+        }
+        lastNodeUpdate[anchor.identifier] = now
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let view = self.arView else { return }
+            let geometry = Self.scnGeometry(from: chunk)
+            if let node = self.meshNodes[anchor.identifier] {
+                node.geometry = geometry
+            } else {
+                let node = SCNNode(geometry: geometry)
+                node.name = "mesh-\(anchor.identifier.uuidString)"
+                view.scene.rootNode.addChildNode(node)
+                self.meshNodes[anchor.identifier] = node
+            }
+        }
+    }
+
+    static func chunk(from anchor: ARMeshAnchor) -> MeshChunk {
+        let geometry = anchor.geometry
+        let vertexSource = geometry.vertices
+        let vertexCount = vertexSource.count
+        var vertices = [Float](repeating: 0, count: vertexCount * 3)
+        let vBuffer = vertexSource.buffer.contents()
+        for i in 0..<vertexCount {
+            let ptr = vBuffer.advanced(by: vertexSource.offset + i * vertexSource.stride)
+            // 逐分量非对齐读取，避免 SIMD3 对齐假设（ARKit 顶点为紧凑 float3）
+            let lx = ptr.loadUnaligned(as: Float.self)
+            let ly = ptr.advanced(by: 4).loadUnaligned(as: Float.self)
+            let lz = ptr.advanced(by: 8).loadUnaligned(as: Float.self)
+            let world4 = anchor.transform * SIMD4<Float>(lx, ly, lz, 1)
+            vertices[i * 3] = world4.x
+            vertices[i * 3 + 1] = world4.y
+            vertices[i * 3 + 2] = world4.z
+        }
+        let faceSource = geometry.faces
+        let faceCount = faceSource.count
+        var indices = [UInt32](repeating: 0, count: faceCount * 3)
+        let fBuffer = faceSource.buffer.contents()
+        for f in 0..<faceCount {
+            for k in 0..<3 {
+                let offset = f * faceSource.indexCountPerFace * faceSource.bytesPerIndex
+                    + k * faceSource.bytesPerIndex
+                let ptr = fBuffer.advanced(by: offset)
+                if faceSource.bytesPerIndex == 4 {
+                    indices[f * 3 + k] = ptr.loadUnaligned(as: UInt32.self)
+                } else {
+                    indices[f * 3 + k] = UInt32(ptr.loadUnaligned(as: UInt16.self))
+                }
+            }
+        }
+        return MeshChunk(vertices: vertices, indices: indices)
+    }
+
+    static func scnGeometry(from chunk: MeshChunk) -> SCNGeometry {
+        var scnVertices: [SCNVector3] = []
+        scnVertices.reserveCapacity(chunk.vertexCount)
+        for i in 0..<chunk.vertexCount {
+            let v = chunk.vertex(at: i)
+            scnVertices.append(SCNVector3(v.x, v.y, v.z))
+        }
+        let source = SCNGeometrySource(vertices: scnVertices)
+        let idx: [Int32] = chunk.indices.map { Int32($0) }
+        let element = SCNGeometryElement(indices: idx, primitiveType: .triangles)
+        let geometry = SCNGeometry(sources: [source], elements: [element])
+        let material = SCNMaterial()
+        material.diffuse.contents = UIColor.systemCyan.withAlphaComponent(0.35)
+        material.fillMode = .lines
+        material.isDoubleSided = true
+        material.lightingModel = .constant
+        geometry.materials = [material]
+        return geometry
+    }
+
+    // MARK: - ARSCNViewDelegate（平面显示）
+
+    func renderer(_ renderer: SCNSceneRenderer, didAdd node: SCNNode, for anchor: ARAnchor) {
+        guard let plane = anchor as? ARPlaneAnchor else { return }
+        let planeNode = Self.makePlaneNode(plane)
+        planeNode.isHidden = !showPlanes
+        node.addChildNode(planeNode)
+        planeNodes[anchor.identifier] = planeNode
+        refreshStats()
+    }
+
+    func renderer(_ renderer: SCNSceneRenderer, didUpdate node: SCNNode, for anchor: ARAnchor) {
+        guard let plane = anchor as? ARPlaneAnchor,
+              let planeNode = planeNodes[anchor.identifier],
+              let scnPlane = planeNode.geometry as? SCNPlane else { return }
+        scnPlane.width = CGFloat(plane.planeExtent.width)
+        scnPlane.height = CGFloat(plane.planeExtent.height)
+        planeNode.position = SCNVector3(plane.center.x, 0, plane.center.z)
+        planeNode.isHidden = !showPlanes
+    }
+
+    func renderer(_ renderer: SCNSceneRenderer, didRemove node: SCNNode, for anchor: ARAnchor) {
+        planeNodes.removeValue(forKey: anchor.identifier)
+        refreshStats()
+    }
+
+    static func makePlaneNode(_ plane: ARPlaneAnchor) -> SCNNode {
+        let scnPlane = SCNPlane(width: CGFloat(plane.planeExtent.width),
+                                height: CGFloat(plane.planeExtent.height))
+        let material = SCNMaterial()
+        material.diffuse.contents = (plane.alignment == .horizontal
+            ? UIColor.systemGreen : UIColor.systemOrange).withAlphaComponent(0.25)
+        material.isDoubleSided = true
+        material.lightingModel = .constant
+        scnPlane.materials = [material]
+        let node = SCNNode(geometry: scnPlane)
+        node.eulerAngles.x = -.pi / 2
+        node.position = SCNVector3(plane.center.x, 0, plane.center.z)
+        node.name = "plane"
+        return node
+    }
+
+    func setPlanesVisible(_ visible: Bool) {
+        showPlanes = visible
+        for (_, n) in planeNodes { n.isHidden = !visible }
+    }
+}
