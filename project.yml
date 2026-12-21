@@ -7,20 +7,14 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.0.1"
+    CURRENT_PROJECT_VERSION: "2"
 targets:
   LidarMeasure:
     type: application
     platform: iOS
     sources:
       - path: LidarMeasure
-        excludes:
-          - "Assets.xcassets"
-    resources:
-      - path: LidarMeasure/Assets.xcassets
-    info:
-      path: LidarMeasure/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.somno7852.lidarmeasure
